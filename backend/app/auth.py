@@ -19,6 +19,7 @@ import secrets
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from typing import Annotated
@@ -45,6 +46,9 @@ LOGIN_WINDOW_SECONDS = int(os.environ.get("ATENEO_LOGIN_WINDOW_SECONDS", 900))
 # Peticiones por usuario a los endpoints que llaman al LLM (cuota del proveedor), ventana móvil.
 AI_MAX_REQUESTS = int(os.environ.get("ATENEO_AI_MAX_REQUESTS", 20))
 AI_WINDOW_SECONDS = int(os.environ.get("ATENEO_AI_WINDOW_SECONDS", 600))
+# Llamadas al LLM en curso: cada una ocupa uno de los 40 hilos de la API hasta 100 s; el resto
+# queda para login, /health y lecturas. Sin hueco se responde 503 al momento, sin esperar.
+AI_SLOTS = threading.BoundedSemaphore(int(os.environ.get("ATENEO_AI_MAX_CONCURRENT", 16)))
 # Proxies propios delante de la API que añaden su entrada a X-Forwarded-For. 0: no se confía en la
 # cabecera (un cliente puede inventarla) y se usa la IP de la conexión.
 TRUSTED_PROXY_HOPS = int(os.environ.get("ATENEO_TRUSTED_PROXY_HOPS", 0))
@@ -246,6 +250,25 @@ def ai_quota(user: Annotated[User, Depends(current_user)]) -> None:
             f"Demasiadas peticiones al asistente. Reintente en {math.ceil(wait / 60)} min.",
             headers={"Retry-After": str(wait)},
         )
+
+
+def take_ai_slot() -> None:
+    """Reserva un hueco para llamar al LLM; 503 con Retry-After si están todos ocupados."""
+    if not AI_SLOTS.acquire(blocking=False):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "El asistente está atendiendo muchas peticiones. Inténtelo en un minuto.",
+            headers={"Retry-After": "30"},
+        )
+
+
+def ai_slot() -> Iterator[None]:
+    """Dependencia: mantiene el hueco mientras dura la petición."""
+    take_ai_slot()
+    try:
+        yield
+    finally:
+        AI_SLOTS.release()
 
 
 def require_roles(*roles: Role):
