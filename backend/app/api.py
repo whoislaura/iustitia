@@ -135,7 +135,7 @@ CORPUS = [Depends(require_roles(Role.TEACHER, Role.ADMIN))]
 def login(body: LoginRequest, request: Request, db: Annotated[Session, Depends(get_db)]):
     """Todos los roles. Credenciales inválidas o usuario inactivo: 401. Demasiados fallos: 429."""
     ip = client_ip(request)
-    wait = login_limiter.retry_after(body.email, ip)
+    wait = login_limiter.attempt(body.email, ip)
     if wait:
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
@@ -143,8 +143,7 @@ def login(body: LoginRequest, request: Request, db: Annotated[Session, Depends(g
             headers={"Retry-After": str(wait)},
         )
     user = authenticate(db, body.email, body.password)
-    if user is None:
-        login_limiter.fail(body.email, ip)
+    if user is None:  # el intento ya se contó en `attempt`
         # Mismo mensaje para correo inexistente, contraseña errónea o usuario inactivo.
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Correo o contraseña incorrectos.")
     login_limiter.succeed(body.email, ip)
