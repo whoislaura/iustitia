@@ -25,8 +25,10 @@ from sqlalchemy.orm import Session, selectinload
 
 from app import citations, corpus, exam_pdf, exams, generation, query
 from app.auth import (
+    AI_SLOTS,
     TOKEN_TTL,
     ai_quota,
+    ai_slot,
     authenticate,
     client_ip,
     create_session,
@@ -35,6 +37,7 @@ from app.auth import (
     login_limiter,
     require_roles,
     revoke_session,
+    take_ai_slot,
 )
 from app.db import get_db
 from app.models import (
@@ -114,7 +117,9 @@ public = APIRouter(prefix="/api/v1", responses=ERRORS)
 router = APIRouter(prefix="/api/v1", responses=ERRORS, dependencies=[Depends(current_user)])
 
 STUDY = [Depends(require_roles(Role.STUDENT, Role.TEACHER))]
-AI = [*STUDY, Depends(ai_quota)]  # endpoints que llaman al LLM
+# Endpoints que llaman al LLM: el hueco va antes que la cuota para que un 503 no la gaste.
+AI = [*STUDY, Depends(ai_slot), Depends(ai_quota)]
+EXAM = [*STUDY, Depends(ai_quota)]  # el examen toma su hueco en segundo plano (run_exam)
 CORPUS = [Depends(require_roles(Role.TEACHER, Role.ADMIN))]
 
 
@@ -730,6 +735,22 @@ STALE_EXAM = timedelta(minutes=10)  # más allá, el proceso que lo generaba se 
 
 def run_exam(bind, exam_id: int, provider: str, kinds: list[str], passages: list[dict]) -> None:
     """Segundo plano: genera las preguntas con su propia sesión y deja el examen ready o failed."""
+    try:
+        take_ai_slot()
+    except HTTPException as exc:
+        with Session(bind) as db:
+            exam = db.get(Exam, exam_id)
+            if exam is not None:
+                exam.status, exam.error = "failed", exc.detail
+                db.commit()
+        return
+    try:
+        build_exam(bind, exam_id, provider, kinds, passages)
+    finally:
+        AI_SLOTS.release()
+
+
+def build_exam(bind, exam_id: int, provider: str, kinds: list[str], passages: list[dict]) -> None:
     with Session(bind) as db:
         exam = db.get(Exam, exam_id)
         if exam is None:  # borrado mientras se generaba
@@ -773,7 +794,7 @@ def expire_stale(db: Session, rows: list[Exam]) -> None:
     "/exams",
     response_model=ExamOut,
     status_code=202,
-    dependencies=AI,
+    dependencies=EXAM,
     tags=["examenes"],
 )
 def create_exam(
